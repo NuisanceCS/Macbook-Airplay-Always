@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AirPlay Anywhere
 // @namespace    airplay-anywhere
-// @version      1.0.0
+// @version      1.1.0
 // @description  Adds an AirPlay button to every video (Safari), removes site blocks on AirPlay, and can force native HLS so streams actually play on the TV.
 // @match        *://*/*
 // @run-at       document-start
@@ -15,6 +15,9 @@
 /*
  * HOW IT WORKS
  *  - Hover over any video: an AirPlay button appears in its top-right corner (also in fullscreen).
+ *    It fades in and out together with the player's own controls. If it can't find the player's
+ *    controls, it behaves like they usually do: shows while the mouse moves over the video or the
+ *    video is paused, hides when the mouse stops for a moment or leaves the video.
  *  - Option+A: AirPlay the main video on the page (the playing / biggest one).
  *  - Sites that set disableRemotePlayback or x-webkit-airplay="deny" get those removed.
  *  - "Native HLS mode" (Tampermonkey menu, per site): many sites stream through MediaSource
@@ -33,7 +36,8 @@
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const IS_TOP = window.top === window;
   const MIN_W = 200, MIN_H = 110;   // ignore thumbnails and tiny ad videos
-  const HIDE_AFTER_MS = 2500;
+  const IDLE_MS = 2500;             // no player controls found: hide after the mouse rests this long
+  const TICK_MS = 150;              // how often to re-check the player's controls
   const HAS_AIRPLAY = 'WebKitPlaybackTargetAvailabilityEvent' in window ||
                       'WebKitPlaybackTargetAvailabilityEvent' in PAGE;
 
@@ -231,8 +235,9 @@
   // ---------------------------------------------------------------------------
   // Overlay UI (inside a closed shadow root so the site's CSS can't touch it)
   // ---------------------------------------------------------------------------
-  let host, bar, apBtn, streamBtn, toastEl, toastTimer = 0, hideTimer = 0;
-  let current = null, overBar = false;
+  let host, bar, apBtn, streamBtn, toastEl, toastTimer = 0;
+  let current = null;                       // the video the button belongs to right now
+  let px = -1, py = -1, lastMove = 0;       // last mouse position in this frame (-1 = mouse is elsewhere)
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
   function airplayIcon() {
@@ -253,8 +258,10 @@
   }
 
   const CSS = `
-    .bar { position: fixed; display: flex; gap: 6px; pointer-events: auto;
+    .bar { position: fixed; display: flex; gap: 6px; pointer-events: auto; opacity: 1;
+           transition: opacity .25s ease;
            font: 600 13px -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+    .bar.off { opacity: 0; pointer-events: none; }
     .bar[hidden], button[hidden], .toast[hidden] { display: none; }
     button { all: unset; box-sizing: border-box; height: 40px; min-width: 40px; padding: 0 9px;
              border-radius: 20px; display: flex; align-items: center; justify-content: center; gap: 6px;
@@ -311,8 +318,6 @@
       const url = streamBtn.dataset.url;
       if (url) window.open(url, '_blank', 'noopener');
     });
-    bar.addEventListener('pointerenter', () => { overBar = true; });
-    bar.addEventListener('pointerleave', () => { overBar = false; scheduleHide(); });
 
     mountHost();
   }
@@ -335,7 +340,7 @@
   }
 
   function place() {
-    if (!current || bar.hidden) return;
+    if (!current || !bar) return;
     const r = current.getBoundingClientRect();
     const bw = bar.offsetWidth || 40;
     const top = Math.max(8, r.top + 12);
@@ -361,37 +366,147 @@
     place();
   }
 
-  function show(v) {
-    if (!bar) return;
-    current = v;
-    mountHost();
-    bar.hidden = false;
-    refresh();
-    scheduleHide();
+  // ---------------------------------------------------------------------------
+  // Showing and hiding: follow the player's own controls
+  // ---------------------------------------------------------------------------
+  const controlsCache = new WeakMap(); // video -> { el, box, rel, h, t }
+
+  // The player's box: the biggest ancestor of the video that is still about the video's size.
+  function playerBox(v) {
+    const vr = v.getBoundingClientRect();
+    let box = null;
+    for (let n = v.parentElement, i = 0; n && n !== document.body && i < 8; n = n.parentElement, i++) {
+      const r = n.getBoundingClientRect();
+      if (r.width > vr.width * 1.2 + 4 || r.height > vr.height * 1.35 + 4) break;
+      box = n;
+    }
+    return box;
   }
 
-  function scheduleHide() {
-    clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => {
-      if (overBar) return scheduleHide();
-      bar.hidden = true;
-      current = null;
-    }, HIDE_AFTER_MS);
+  // Is this element actually visible? (not display:none, hidden, faded out, or slid out of place)
+  function looksShown(el, c, v) {
+    if (!el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    if (c && v) {
+      const offset = r.top - v.getBoundingClientRect().top;
+      if (Math.abs(offset - c.rel) > c.h * 0.6) return false;
+    }
+    for (let n = el, i = 0; n && n.nodeType === 1 && i < 15; n = n.parentElement, i++) {
+      const cs = getComputedStyle(n);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.2) return false;
+      if (c && n === c.box) break;
+    }
+    return true;
+  }
+
+  // Find the player's control bar: an element named like "controls", running along the bottom
+  // of the video, most of its width. Only locked onto while it's visible, so we learn where it sits.
+  function findControls(v) {
+    const now = performance.now();
+    const cached = controlsCache.get(v);
+    if (cached && (cached.el ? cached.el.isConnected : now - cached.t < 1000)) return cached;
+    const entry = { el: null, box: null, rel: 0, h: 0, t: now };
+    const box = playerBox(v);
+    if (box) {
+      const vr = v.getBoundingClientRect();
+      let best = -Infinity;
+      for (const el of box.querySelectorAll('[class*="control" i], [id*="control" i]')) {
+        if (el.contains(v)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < vr.width * 0.4 || r.height < 16 || r.height > vr.height * 0.45) continue;
+        if (r.bottom < vr.top + vr.height * 0.5 || r.top > vr.bottom + 80) continue;
+        if (!looksShown(el, null, null)) continue;
+        if (r.bottom > best) {
+          best = r.bottom;
+          Object.assign(entry, { el, box, rel: r.top - vr.top, h: r.height });
+        }
+      }
+    }
+    controlsCache.set(v, entry);
+    return entry;
+  }
+
+  function pointerIn(r) {
+    return px >= 0 && px >= r.left && px <= r.right && py >= r.top && py <= r.bottom;
+  }
+
+  function cursorHidden() {
+    if (px < 0) return false;
+    const el = document.elementFromPoint(px, py);
+    return !!el && getComputedStyle(el).cursor === 'none';
+  }
+
+  function wanted(v) {
+    const r = visibleRect(v);
+    if (!r) return false;
+    const now = performance.now();
+    // Don't vanish out from under the mouse while someone is reaching for the button.
+    if (!bar.classList.contains('off') && pointerIn(bar.getBoundingClientRect()) && now - lastMove < 5000) return true;
+    // The mouse is moving over the video: players always bring their controls back for that,
+    // so show right away instead of waiting for their fade-in.
+    if (pointerIn(r) && now - lastMove < 400) return true;
+    const c = findControls(v);
+    if (c.el) {
+      // Follow the player's controls. While playing, also give up after 5 s without the mouse
+      // moving, in case what we found is a bar that never hides.
+      return looksShown(c.el, c, v) && (v.paused || now - lastMove < 5000);
+    }
+    // No controls found: behave like a typical player.
+    return pointerIn(r) && !cursorHidden() && (v.paused || now - lastMove < IDLE_MS);
+  }
+
+  let ticker = 0, offSince = 0;
+
+  function setVisible(on) {
+    if (on) { mountHost(); bar.hidden = false; }
+    bar.classList.toggle('off', !on);
+  }
+
+  function tick() {
+    const v = current;
+    if (!v || !v.isConnected) return release();
+    const on = wanted(v);
+    setVisible(on);
+    if (on) { refresh(); offSince = 0; return; }
+    if (!offSince) offSince = performance.now();
+    else if (performance.now() - offSince > 1500 && !pointerIn(v.getBoundingClientRect())) release();
+  }
+
+  function release() {
+    clearInterval(ticker);
+    ticker = 0;
+    current = null;
+    offSince = 0;
+    if (bar) setVisible(false);
+  }
+
+  function watch(v) {
+    if (!bar) return;
+    if (v !== current) { current = v; offSince = 0; }
+    if (!ticker) ticker = setInterval(tick, TICK_MS);
+    tick();
   }
 
   // ---------------------------------------------------------------------------
   // Events
   // ---------------------------------------------------------------------------
-  let pending = false, px = 0, py = 0;
+  let pending = false;
   addEventListener('pointermove', e => {
-    px = e.clientX; py = e.clientY;
+    px = e.clientX; py = e.clientY; lastMove = performance.now();
     if (pending) return;
     pending = true;
     requestAnimationFrame(() => {
       pending = false;
       const v = videoAt(px, py);
-      if (v) show(v);
+      if (v) watch(v);
+      else if (current) tick();
     });
+  }, { capture: true, passive: true });
+
+  // The mouse left this page (or this embedded player).
+  addEventListener('mouseout', e => {
+    if (!e.relatedTarget) { px = py = -1; if (current) tick(); }
   }, { capture: true, passive: true });
 
   addEventListener('scroll', () => place(), { capture: true, passive: true });

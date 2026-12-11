@@ -21,6 +21,7 @@ Many sites hide Safari's AirPlay button, block AirPlay outright, or stream video
 ## Using it
 
 - **AirPlay button:** Move the mouse over a video and an AirPlay button appears in its top-right corner. It also works in fullscreen and inside players embedded from other sites. Click it, pick your TV, and you're done.
+  - It comes and goes with the player's own controls: it fades in when they appear and fades out when they hide, and it stays up while the video is paused. On players where it can't find the controls, it does what most players do: it shows while the mouse moves over the video and hides when the mouse rests for a moment or leaves the video.
   - **Blue** means the video is playing on AirPlay right now. Click it again to switch devices or stop.
   - **Dimmed** means Safari hasn't found any AirPlay devices yet. You can still click it to try.
 - **Option+A:** Sends the main video on the page (the one playing, or the biggest one) to AirPlay without hunting for the button. If the player sits in an embedded frame, click on the player first so the shortcut reaches it.
